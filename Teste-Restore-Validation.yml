@@ -1,0 +1,539 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Stack para acionar Lambda após AWS Backup Restore/Restore Testing COMPLETED.
+  Lambda valida IMDSv2 em EC2 restaurada, faz handshake TCP em RDS restaurado,
+  e grava resultados no S3. Inclui VPC isolada (sem internet) + endpoints VPC + SGs EC2/RDS.
+
+Parameters:
+  VpcCidr:
+    Type: String
+    Default: 172.21.0.0/18
+    Description: CIDR da VPC isolada
+  PrivateSubnet1Cidr:
+    Type: String
+    Default: 172.21.0.0/23
+  PrivateSubnet2Cidr:
+    Type: String
+    Default: 172.21.12.0/23
+  LambdaTimeoutSeconds:
+    Type: Number
+    Default: 60
+  LambdaMemoryMB:
+    Type: Number
+    Default: 256
+
+Resources:
+  # ---------------------------
+  # VPC ISOLADA
+  # ---------------------------
+  IsolatedVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-isolated-vpc'
+
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref IsolatedVPC
+      CidrBlock: !Ref PrivateSubnet1Cidr
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-private-a'
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref IsolatedVPC
+      CidrBlock: !Ref PrivateSubnet2Cidr
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-private-b'
+
+  RtPrivate1:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref IsolatedVPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-rt-private-a'
+
+  RtPrivate2:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref IsolatedVPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-rt-private-b'
+
+  RtAssoc1:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref RtPrivate1
+      SubnetId: !Ref PrivateSubnet1
+
+  RtAssoc2:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref RtPrivate2
+      SubnetId: !Ref PrivateSubnet2
+
+  # ---------------------------
+  # SECURITY GROUPS
+  # ---------------------------
+  LambdaSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: 'Egress dentro da VPC para Lambda'
+      VpcId: !Ref IsolatedVPC
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: !Ref VpcCidr
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-lambda-sg'
+
+  VpcEndpointSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: 'Permite HTTPS da Lambda para os VPC Interface Endpoints'
+      VpcId: !Ref IsolatedVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref LambdaSG
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-vpce-sg'
+
+  EC2SG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: 'SG para EC2 restaurada em restore testing'
+      VpcId: !Ref IsolatedVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          SourceSecurityGroupId: !Ref LambdaSG
+        - IpProtocol: -1
+          SourceSecurityGroupId: !Ref LambdaSG
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-ec2-sg'
+
+  RDSSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: 'SG para RDS restaurado em restore testing'
+      VpcId: !Ref IsolatedVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref LambdaSG
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref LambdaSG
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-rds-sg'
+
+  # ---------------------------
+  # VPC ENDPOINTS
+  # ---------------------------
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref IsolatedVPC
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
+      VpcEndpointType: Gateway
+      RouteTableIds:
+        - !Ref RtPrivate1
+        - !Ref RtPrivate2
+
+  Ec2InterfaceEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref IsolatedVPC
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ec2'
+      VpcEndpointType: Interface
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+      SecurityGroupIds:
+        - !Ref VpcEndpointSG
+      PrivateDnsEnabled: true
+
+  RdsInterfaceEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref IsolatedVPC
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.rds'
+      VpcEndpointType: Interface
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+      SecurityGroupIds:
+        - !Ref VpcEndpointSG
+      PrivateDnsEnabled: true
+
+  LogsInterfaceEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref IsolatedVPC
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.logs'
+      VpcEndpointType: Interface
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+      SecurityGroupIds:
+        - !Ref VpcEndpointSG
+      PrivateDnsEnabled: true
+
+  StsInterfaceEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref IsolatedVPC
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.sts'
+      VpcEndpointType: Interface
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+      SecurityGroupIds:
+        - !Ref VpcEndpointSG
+      PrivateDnsEnabled: true
+
+  # ---------------------------
+  # S3 Bucket de resultados
+  # ---------------------------
+  ResultsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerPreferred
+      VersioningConfiguration:
+        Status: Enabled
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-results-bucket'
+
+  ResultsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ResultsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EnforceTLS
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !Sub 'arn:aws:s3:::${ResultsBucket}'
+              - !Sub 'arn:aws:s3:::${ResultsBucket}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  # ---------------------------
+  # IAM Role da Lambda
+  # ---------------------------
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-lambda-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - lambda.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: LambdaDescribeAndS3Policy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Ec2Describe
+                Effect: Allow
+                Action:
+                  - ec2:DescribeInstances
+                  - ec2:DescribeNetworkInterfaces
+                Resource: '*'
+              - Sid: RdsDescribe
+                Effect: Allow
+                Action:
+                  - rds:DescribeDBInstances
+                  - rds:DescribeDBClusters
+                  - rds:ListTagsForResource
+                Resource: '*'
+              - Sid: S3PutResults
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:PutObjectAcl
+                Resource:
+                  - !Sub 'arn:aws:s3:::${ResultsBucket}/*'
+
+  # ---------------------------
+  # Lambda Function
+  # ---------------------------
+  RestoreValidationFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-restore-validation'
+      Description: 'Valida IMDSv2 de EC2 restaurada e faz handshake TCP com RDS restaurado; grava resultado no S3'
+      Role: !GetAtt LambdaRole.Arn
+      Runtime: python3.12
+      Timeout: !Ref LambdaTimeoutSeconds
+      MemorySize: !Ref LambdaMemoryMB
+      Handler: index.handler
+      VpcConfig:
+        SubnetIds:
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
+        SecurityGroupIds:
+          - !Ref LambdaSG
+      Environment:
+        Variables:
+          RESULTS_BUCKET: !Ref ResultsBucket
+      Code:
+        ZipFile: |
+          import json, os, re, socket, time, datetime
+          import boto3
+          s3 = boto3.client('s3')
+          ec2 = boto3.client('ec2')
+          rds = boto3.client('rds')
+          BUCKET = os.environ.get('RESULTS_BUCKET')
+
+          ARN_RE = re.compile(r'^arn:aws:[a-z0-9-]+:[a-z0-9-]*:\d{12}:.+')
+
+          def _now_iso():
+            return datetime.datetime.utcnow().replace(tzinfo=datetime.timezone.utc).isoformat()
+
+          def _collect_arns_from_detail(detail):
+            arns = set()
+            for k in ('createdResourceArn', 'createdResourceArns', 'restoredResourceArn', 'restoredResourceArns', 'resourceArn'):
+              v = detail.get(k)
+              if isinstance(v, str) and v.startswith('arn:'):
+                arns.add(v)
+              elif isinstance(v, list):
+                for item in v:
+                  if isinstance(item, str) and item.startswith('arn:'):
+                    arns.add(item)
+            def walk(x):
+              if isinstance(x, dict):
+                for vv in x.values():
+                  walk(vv)
+              elif isinstance(x, list):
+                for vv in x:
+                  walk(vv)
+              elif isinstance(x, str) and ARN_RE.match(x):
+                arns.add(x)
+            walk(detail)
+            ec2_arns = [a for a in arns if ':ec2:' in a and ('instance/' in a or ':instance/' in a)]
+            rds_arns = [a for a in arns if ':rds:' in a and (':db:' in a or ':cluster:' in a)]
+            preferred = []
+            for a in (detail.get('createdResourceArn'), detail.get('restoredResourceArn')):
+              if isinstance(a, str) and a in ec2_arns + rds_arns:
+                preferred.append(a)
+            ordered = list(dict.fromkeys(preferred + ec2_arns + rds_arns))
+            return ordered
+
+          def _parse_ec2_instance_id(arn):
+            try:
+              res = arn.split(':', 5)[5]  # 'instance/i-0123'
+              return res.split('/')[1]
+            except Exception:
+              return None
+
+          def _parse_rds_id_and_kind(arn):
+            try:
+              res = arn.split(':', 5)[5]  # 'db:mydb' or 'cluster:mycluster'
+              kind, ident = res.split(':', 1)
+              return kind, ident
+            except Exception:
+              return None, None
+
+          def validate_ec2_imds(instance_id):
+            check = {'type': 'EC2_IMDS', 'instanceId': instance_id, 'ok': False, 'details': {}}
+            try:
+              resp = ec2.describe_instances(InstanceIds=[instance_id])
+              reservations = resp.get('Reservations', [])
+              if not reservations or not reservations[0]['Instances']:
+                check['details'] = {'error': 'Instance not found'}
+                return check
+              inst = reservations[0]['Instances'][0]
+              md = inst.get('MetadataOptions', {})
+              required = (md.get('HttpTokens') == 'required') and (md.get('HttpEndpoint') == 'enabled')
+              check['ok'] = bool(required)
+              check['details'] = {
+                'HttpTokens': md.get('HttpTokens'),
+                'HttpEndpoint': md.get('HttpEndpoint'),
+                'InstanceState': inst.get('State', {}).get('Name'),
+                'InstanceType': inst.get('InstanceType'),
+                'PrivateIpAddress': inst.get('PrivateIpAddress'),
+                'SubnetId': inst.get('SubnetId'),
+                'VpcId': inst.get('VpcId'),
+              }
+              return check
+            except Exception as e:
+              check['details'] = {'error': str(e)}
+              return check
+
+          def tcp_handshake(host, port, timeout=3.0):
+            start = time.time()
+            try:
+              with socket.create_connection((host, int(port)), timeout=timeout):
+                return True, round(time.time() - start, 3), None
+            except Exception as e:
+              return False, round(time.time() - start, 3), str(e)
+
+          def validate_rds_connectivity(kind, identifier):
+            check = {'type': 'RDS_TCP', 'identifier': identifier, 'kind': kind, 'ok': False, 'details': {}}
+            try:
+              endpoint, port, engine = None, None, None
+              if kind == 'db':
+                di = rds.describe_db_instances(DBInstanceIdentifier=identifier)['DBInstances'][0]
+                endpoint = di.get('Endpoint', {}).get('Address')
+                port = di.get('Endpoint', {}).get('Port')
+                engine = di.get('Engine')
+              elif kind == 'cluster':
+                dc = rds.describe_db_clusters(DBClusterIdentifier=identifier)['DBClusters'][0]
+                endpoint = dc.get('Endpoint') or dc.get('ReaderEndpoint')
+                port = dc.get('Port')
+                engine = dc.get('Engine')
+              else:
+                check['details'] = {'error': f'Unsupported RDS kind: {kind}'}
+                return check
+
+              if not endpoint or not port:
+                check['details'] = {'error': 'Endpoint/Port not available'}
+                return check
+
+              ok, elapsed, err = tcp_handshake(endpoint, port, timeout=3.0)
+              check['ok'] = ok
+              check['details'] = {
+                'endpoint': endpoint,
+                'port': port,
+                'engine': engine,
+                'latencySec': elapsed,
+                'error': err
+              }
+              return check
+            except Exception as e:
+              check['details'] = {'error': str(e)}
+              return check
+
+          def handler(event, context):
+            detail = event.get('detail', {}) or {}
+            job_id = (detail.get('restoreJobId') or detail.get('jobId') or
+                      detail.get('testExecutionId') or detail.get('id') or 'unknown')
+            arns = _collect_arns_from_detail(detail)
+            checks = []
+            for arn in arns:
+              if ':ec2:' in arn and 'instance/' in arn:
+                iid = _parse_ec2_instance_id(arn)
+                if iid:
+                  checks.append(validate_ec2_imds(iid))
+              elif ':rds:' in arn and (':db:' in arn or ':cluster:' in arn):
+                kind, ident = _parse_rds_id_and_kind(arn)
+                if kind and ident:
+                  checks.append(validate_rds_connectivity(kind, ident))
+
+            result = {
+              'timestamp': _now_iso(),
+              'eventSource': event.get('source'),
+              'detailType': event.get('detail-type'),
+              'jobId': job_id,
+              'state': detail.get('state'),
+              'resourceType': detail.get('resourceType'),
+              'createdArns': arns,
+              'checks': checks
+            }
+
+            key = f"results/{datetime.datetime.utcnow().strftime('%Y/%m/%d')}/restore-validation-{job_id}.json"
+            body = json.dumps(result, ensure_ascii=False).encode('utf-8')
+            s3.put_object(
+              Bucket=BUCKET,
+              Key=key,
+              Body=body,
+              ContentType='application/json',
+              ServerSideEncryption='AES256'
+            )
+            return {'bucket': BUCKET, 'key': key, 'checksCount': len(checks)}
+
+  # ---------------------------
+  # EventBridge Rule
+  # ---------------------------
+  BackupRestoreCompletedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${AWS::StackName}-backup-restore-completed'
+      Description: Dispara Lambda quando AWS Backup restore/restore testing COMPLETED
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.backup
+        detail-type:
+          - Restore Job State Change
+          - Restore Testing Plan Execution State Change
+          - Restore Testing Selection State Change
+        detail:
+          state:
+            - COMPLETED
+      Targets:
+        - Arn: !GetAtt RestoreValidationFunction.Arn
+          Id: RestoreValidationFunctionTarget
+
+  PermissionForEventsToInvokeLambda:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref RestoreValidationFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt BackupRestoreCompletedRule.Arn
+
+Outputs:
+  VpcId:
+    Value: !Ref IsolatedVPC
+  PrivateSubnets:
+    Value: !Join [',', [!Ref PrivateSubnet1, !Ref PrivateSubnet2]]
+  ResultsBucketName:
+    Value: !Ref ResultsBucket
+  LambdaArn:
+    Value: !GetAtt RestoreValidationFunction.Arn
+  EventRuleName:
+    Value: !Ref BackupRestoreCompletedRule
+  LambdaSecurityGroupId:
+    Value: !Ref LambdaSG
+  EC2SecurityGroupId:
+    Value: !Ref EC2SG
+  RDSSecurityGroupId:
+    Value: !Ref RDSSG
